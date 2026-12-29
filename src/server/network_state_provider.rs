@@ -1078,7 +1078,7 @@ impl NetworkState {
         self.allocate_ip_and_get_entry_as(reg_req, random_id, sender, ClientType::Vnt, Vec::new())
     }
 
-    pub fn collect_expired_devices(&self) -> Vec<String> {
+    pub fn collect_expired_devices(&self) -> Vec<(String, Ipv4Addr)> {
         if self.group_type() == db::GroupType::RemoteDesktop {
             return Vec::new();
         }
@@ -1086,9 +1086,8 @@ impl NetworkState {
         guard.collect_expired_devices(self.lease_duration.unwrap_or_default())
     }
 
-    pub fn remove_devices(&self, device_ids: &[String]) -> Vec<String> {
-        let mut guard = self.lease_state.lock();
-        guard.remove_devices(device_ids)
+    pub fn release_expired_ip(&self, device_id: &str, ip: Ipv4Addr) -> bool {
+        self.lease_state.lock().release_expired_ip(device_id, ip)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1385,11 +1384,12 @@ impl NetworkStateInner {
         (true, Some(record))
     }
 
-    fn collect_expired_devices(&self, lease_duration: Duration) -> Vec<String> {
+    fn collect_expired_devices(&self, lease_duration: Duration) -> Vec<(String, Ipv4Addr)> {
         let now = SystemTime::now();
         self.device_map
             .iter()
             .filter_map(|(k, v)| {
+                let ip = v.ip?;
                 if v.client_type == ClientType::RemoteDesktop
                     || v.is_connected
                     || v.ip_type != DeviceIpType::Dynamic
@@ -1400,38 +1400,30 @@ impl NetworkStateInner {
                     if disconnect_time + lease_duration > now {
                         return None;
                     }
-                    return Some(k.clone());
+                    return Some((k.clone(), ip));
                 }
                 None
             })
             .collect()
     }
 
-    fn remove_devices(&mut self, device_ids: &[String]) -> Vec<String> {
-        if device_ids.is_empty() {
-            return Vec::new();
+    fn release_expired_ip(&mut self, device_id: &str, ip: Ipv4Addr) -> bool {
+        let Some(entry) = self.device_map.get_mut(device_id) else {
+            return false;
+        };
+        if entry.client_type == ClientType::RemoteDesktop
+            || entry.is_connected
+            || entry.ip_type != DeviceIpType::Dynamic
+            || entry.ip != Some(ip)
+        {
+            return false;
         }
+        entry.ip = None;
+        self.device_ip_map.remove(&ip);
         self.data_version += 1;
-        let mut released = Vec::new();
-        for device_id in device_ids {
-            if let Some(entry) = self.device_map.get_mut(device_id) {
-                if entry.client_type == ClientType::RemoteDesktop
-                    || entry.is_connected
-                    || entry.ip_type != DeviceIpType::Dynamic
-                {
-                    continue;
-                }
-                if let Some(ip) = entry.ip.take() {
-                    self.device_ip_map.remove(&ip);
-                    released.push(device_id.clone());
-                }
-                entry.data_version = self.data_version;
-            }
-        }
-        if !released.is_empty() {
-            self.full_sync_version = self.data_version;
-        }
-        released
+        entry.data_version = self.data_version;
+        self.full_sync_version = self.data_version;
+        true
     }
 
     fn add_device(&mut self, device_entry: DeviceEntry) {
@@ -2310,8 +2302,15 @@ mod tests {
         assert_eq!(state.full_sync_version, 0);
 
         let expired = state.collect_expired_devices(Duration::from_secs(1));
-        assert_eq!(expired, vec![dynamic_id.clone()]);
-        assert_eq!(state.remove_devices(&expired), vec![dynamic_id.clone()]);
+        let ip = Ipv4Addr::new(10, 26, 0, 2);
+        assert_eq!(expired, vec![(dynamic_id.clone(), ip)]);
+        assert!(!state.release_expired_ip(&dynamic_id, Ipv4Addr::new(10, 26, 0, 3)));
+        assert!(state.release_expired_ip(&dynamic_id, ip));
+        assert!(
+            state
+                .collect_expired_devices(Duration::from_secs(1))
+                .is_empty()
+        );
         assert_eq!(state.full_sync_version, state.data_version);
         assert!(state.device_map.contains_key(&dynamic_id));
         assert_eq!(state.device_map.get(&dynamic_id).unwrap().ip, None);
