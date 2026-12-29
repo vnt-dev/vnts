@@ -785,11 +785,17 @@ async fn save_or_update_device_on(pool: &SqlitePool, device: &DeviceRecord) -> a
 ///
 /// 受管 VNT 的目标地址属于 revisioned subscription envelope，客户端在注册前
 /// 就必须取得它；因此不能在离线租约清理时抹掉该设备表值。
-pub async fn release_device_ip(network_code: &str, device_id: &str) -> anyhow::Result<()> {
+/// 只有持久化层允许释放该租约，分配器才可以复用地址。
+pub async fn release_device_ip(
+    network_code: &str,
+    device_id: &str,
+    ip: Ipv4Addr,
+) -> anyhow::Result<bool> {
     let Some(pool) = DB_POOL.get() else {
-        return Ok(());
+        // 未启用持久化时，内存是唯一的租约来源。
+        return Ok(true);
     };
-    release_device_ip_on(pool, network_code, device_id).await
+    release_device_ip_on(pool, network_code, device_id, ip).await
 }
 
 /// Pool-parameterized core of [`release_device_ip`] so tests can exercise the
@@ -798,11 +804,13 @@ async fn release_device_ip_on(
     pool: &SqlitePool,
     network_code: &str,
     device_id: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
+    ip: Ipv4Addr,
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(
         r#"UPDATE devices
            SET ip = NULL
            WHERE network_code = ? AND device_id = ? AND client_type != 3
+             AND ip = ? AND ip_type = ?
              AND NOT EXISTS (
                  SELECT 1 FROM vnt_device_configs
                  WHERE vnt_device_configs.network_code = devices.network_code
@@ -811,11 +819,13 @@ async fn release_device_ip_on(
     )
     .bind(network_code)
     .bind(device_id)
+    .bind(ip.to_string())
+    .bind(DeviceIpType::Dynamic as i32)
     .execute(pool)
     .await
     .context("Failed to release device IP")?;
 
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 #[allow(dead_code)]
@@ -1717,6 +1727,7 @@ mod tests {
                 network_code TEXT NOT NULL,
                 device_id TEXT NOT NULL,
                 ip TEXT,
+                ip_type INTEGER NOT NULL DEFAULT 0,
                 client_type INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(network_code, device_id)
             )",
@@ -1753,12 +1764,21 @@ mod tests {
         .await
         .unwrap();
 
-        super::release_device_ip_on(&pool, "net", "dynamic")
-            .await
-            .unwrap();
-        super::release_device_ip_on(&pool, "net", "managed")
-            .await
-            .unwrap();
+        let dynamic = "10.0.0.2".parse().unwrap();
+        let managed = "10.0.0.3".parse().unwrap();
+        for (device, ip, released) in [
+            ("managed", managed, false),
+            ("dynamic", managed, false), // Stale address snapshot.
+            ("dynamic", dynamic, true),
+            ("dynamic", dynamic, false), // Already released.
+        ] {
+            assert_eq!(
+                super::release_device_ip_on(&pool, "net", device, ip)
+                    .await
+                    .unwrap(),
+                released
+            );
+        }
 
         let dynamic_ip: Option<String> = sqlx::query(
             "SELECT ip FROM devices WHERE network_code = 'net' AND device_id = 'dynamic'",

@@ -12,7 +12,7 @@ use crate::server::control_server::db::{
     ClientType, DeviceIpType, GroupType, Ikev2InputRoute, NetworkRecord, NetworkSource, NetworkType,
 };
 use crate::server::network_state_provider::{
-    NetworkState, NetworkStateProvider, format_system_time_local, i64_to_system_time,
+    DeviceEntry, NetworkState, NetworkStateProvider, format_system_time_local, i64_to_system_time,
 };
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -38,6 +38,7 @@ const SUBSCRIPTION_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum RegistrationStatus {
     Confirmed,
     PendingConfirmation,
+    RolledBack,
 }
 
 /// Result of attempting to place a managed-configuration revision on the
@@ -901,7 +902,15 @@ impl ControlService {
             let nc = network_code.clone();
             let record = entry.to_record(&nc);
             progress.stage("save_device_db");
-            db::save_or_update_device(&record).await?;
+            if let Err(error) = db::save_or_update_device(&record).await {
+                log::warn!(
+                    "Rolling back registration network_code={network_code},device_id={},ip={}: {error:#}",
+                    session.device_id,
+                    session.ip
+                );
+                session.rollback_registration(existing);
+                return Err(error);
+            }
         }
 
         Ok(session)
@@ -1511,7 +1520,11 @@ impl ControlService {
         }
     }
 
-    async fn release_expired_ips(&self, state: &Arc<NetworkState>) {
+    async fn release_expired_ips(
+        &self,
+        state: &NetworkState,
+        release_ip: impl AsyncFn(&str, &str, Ipv4Addr) -> anyhow::Result<bool>,
+    ) {
         let network_code = state.network_code();
         let progress = crate::utils::diagnostics::Operation::new(
             "release_expired_ips",
@@ -1526,24 +1539,24 @@ impl ControlService {
         progress.stage("wait_mutation_lock");
         let _guard = mutation_lock.lock().await;
         progress.stage("collect_expired_devices");
-        let expired_devices = state.collect_expired_devices();
-
-        if expired_devices.is_empty() {
-            return;
-        }
-
-        progress.stage("remove_expired_devices");
-        let expired_devices = state.remove_devices(&expired_devices);
-
-        for device_id in expired_devices {
-            log::info!(
-                "release IP for offline device network_code={},device_id={}",
-                network_code,
-                device_id
-            );
+        // 受管设备的地址由数据库保留。持久化层确认释放前，不得让分配器复用它。
+        for (device_id, ip) in state.collect_expired_devices() {
             progress.stage("release_ip_db");
-            if let Err(e) = db::release_device_ip(&network_code, &device_id).await {
-                log::error!("Error releasing device IP: {}", e);
+            match release_ip(&network_code, &device_id, ip).await {
+                Ok(false) => continue,
+                Err(error) => {
+                    log::error!(
+                        "Error releasing device IP network_code={network_code},device_id={device_id},ip={ip}: {error:#}"
+                    );
+                    continue;
+                }
+                Ok(true) => {}
+            }
+            progress.stage("release_ip_memory");
+            if state.release_expired_ip(&device_id, ip) {
+                log::info!(
+                    "release IP for offline device network_code={network_code},device_id={device_id},ip={ip}"
+                );
             }
         }
     }
@@ -1566,7 +1579,9 @@ impl ControlService {
 
                 for state in state_list {
                     progress.stage("release_expired_ips");
-                    service.release_expired_ips(&state).await;
+                    service
+                        .release_expired_ips(&state, db::release_device_ip)
+                        .await;
                 }
 
                 drop(progress);
@@ -3130,6 +3145,38 @@ pub struct Session {
     subscription_sessions: Arc<DashMap<(String, String), SubscriptionSessionEntry>>,
 }
 
+impl Session {
+    // Called with the network mutation lock held. Drop must not persist a
+    // rejected allocation as an ordinary disconnect.
+    fn rollback_registration(mut self, mut previous: Option<DeviceEntry>) {
+        self.registration_status = RegistrationStatus::RolledBack;
+        if self
+            .network_state
+            .offline_ip(
+                &self.device_id,
+                self.ip,
+                self.random_id,
+                &self.client_instance_id,
+            )
+            .is_none()
+        {
+            // Another link still owns the live session.
+            return;
+        }
+        if let Some(entry) = previous.as_mut()
+            && entry.is_connected
+        {
+            // Replacing a sender already retired the old connection. Restore
+            // its reservation, without advertising a nonexistent live link.
+            entry.is_connected = false;
+            entry.subnet_advertisement_active = false;
+            entry.disconnect_time = Some(SystemTime::now());
+        }
+        self.network_state
+            .restore_device_config(&self.device_id, previous);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let progress = crate::utils::diagnostics::Operation::new(
@@ -3154,6 +3201,7 @@ impl Drop for Session {
             }
         }
         match self.registration_status {
+            RegistrationStatus::RolledBack => {}
             RegistrationStatus::Confirmed => {
                 progress.stage("offline_ip");
                 let record = self.network_state.offline_ip(
@@ -3607,6 +3655,52 @@ mod tests {
         request.ip_variable = false;
         request.client_instance_id = vec![client_instance_id; 32];
         request
+    }
+
+    #[tokio::test]
+    async fn rejected_registration_restores_the_previous_reservation() {
+        let service = multi_link_test_service("net", "10.80.0.0/24".parse().unwrap()).await;
+        let (sender, _receiver) = mpsc::channel(8);
+        let first = service
+            .register(registration("net", "new"), sender.clone())
+            .await
+            .unwrap();
+        let state = first.network_state.clone();
+        let ip = first.ip;
+        first.rollback_registration(None);
+        assert!(!state.has_device("new"));
+        assert_eq!(
+            state.first_available_ip_excluding(&HashSet::new()).unwrap(),
+            ip
+        );
+
+        let active = service
+            .register(fixed_registration("net", "known", ip, 1), sender.clone())
+            .await
+            .unwrap();
+        let previous = state.get_device_entry("known");
+        let extra = service
+            .register(fixed_registration("net", "known", ip, 1), sender.clone())
+            .await
+            .unwrap();
+        extra.rollback_registration(previous);
+        assert!(state.is_device_online("known"));
+        drop(active);
+        assert!(!state.is_device_online("known"));
+
+        let previous = state.get_device_entry("known");
+        let other = Ipv4Addr::new(10, 80, 0, 3);
+        let changed = service
+            .register(fixed_registration("net", "known", other, 2), sender)
+            .await
+            .unwrap();
+        changed.rollback_registration(previous);
+        assert_eq!(state.configured_ip("known"), Some(ip));
+        assert!(!state.is_device_online("known"));
+        assert_eq!(
+            state.first_available_ip_excluding(&HashSet::new()).unwrap(),
+            other
+        );
     }
 
     #[tokio::test]
@@ -4304,6 +4398,56 @@ mod tests {
                 .ip_type,
             DeviceIpType::Fixed
         );
+    }
+
+    #[tokio::test]
+    async fn lease_cleanup_only_reuses_confirmed_releases() {
+        let net = "10.80.0.0/24".parse::<Ipv4Net>().unwrap();
+        let service = ControlService::new(
+            net,
+            HashMap::from([("net".to_owned(), net)]),
+            HashSet::new(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let ip = |last| Ipv4Addr::new(10, 80, 0, last);
+        for (device, last) in [("managed", 2), ("failed", 3), ("dynamic", 4)] {
+            service
+                .add_device("net", device, ip(last), DeviceIpType::Dynamic)
+                .await
+                .unwrap();
+        }
+        let state = service.get_network_state("net").unwrap();
+        service
+            .release_expired_ips(&state, async |_, device, _| match device {
+                "managed" => Ok(false),
+                "failed" => anyhow::bail!("write failed"),
+                "dynamic" => Ok(true),
+                _ => unreachable!(),
+            })
+            .await;
+        assert_eq!(state.configured_ip("managed"), Some(ip(2)));
+        assert_eq!(state.configured_ip("failed"), Some(ip(3)));
+        assert_eq!(state.configured_ip("dynamic"), None);
+        assert!(state.has_device("dynamic"));
+
+        let (sender, _receiver) = mpsc::channel(8);
+        let session = service
+            .register(registration("net", "new"), sender)
+            .await
+            .unwrap();
+        assert_eq!(session.ip, ip(4));
+
+        // On retry the failed write succeeds, while the managed IP stays reserved.
+        service
+            .release_expired_ips(&state, async |_, device, _| Ok(device == "failed"))
+            .await;
+        assert_eq!(
+            state.first_available_ip_excluding(&HashSet::new()).unwrap(),
+            ip(3)
+        );
+        assert!(state.is_device_online("new"));
     }
 
     #[tokio::test]
