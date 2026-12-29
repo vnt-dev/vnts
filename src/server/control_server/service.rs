@@ -12,7 +12,7 @@ use crate::server::control_server::db::{
     ClientType, DeviceIpType, GroupType, Ikev2InputRoute, NetworkRecord, NetworkSource, NetworkType,
 };
 use crate::server::network_state_provider::{
-    NetworkState, NetworkStateProvider, format_system_time_local, i64_to_system_time,
+    DeviceEntry, NetworkState, NetworkStateProvider, format_system_time_local, i64_to_system_time,
 };
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -38,6 +38,7 @@ const SUBSCRIPTION_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum RegistrationStatus {
     Confirmed,
     PendingConfirmation,
+    RolledBack,
 }
 
 /// Result of attempting to place a managed-configuration revision on the
@@ -901,7 +902,15 @@ impl ControlService {
             let nc = network_code.clone();
             let record = entry.to_record(&nc);
             progress.stage("save_device_db");
-            db::save_or_update_device(&record).await?;
+            if let Err(error) = db::save_or_update_device(&record).await {
+                log::warn!(
+                    "Rolling back registration network_code={network_code},device_id={},ip={}: {error:#}",
+                    session.device_id,
+                    session.ip
+                );
+                session.rollback_registration(existing);
+                return Err(error);
+            }
         }
 
         Ok(session)
@@ -3136,6 +3145,38 @@ pub struct Session {
     subscription_sessions: Arc<DashMap<(String, String), SubscriptionSessionEntry>>,
 }
 
+impl Session {
+    // Called with the network mutation lock held. Drop must not persist a
+    // rejected allocation as an ordinary disconnect.
+    fn rollback_registration(mut self, mut previous: Option<DeviceEntry>) {
+        self.registration_status = RegistrationStatus::RolledBack;
+        if self
+            .network_state
+            .offline_ip(
+                &self.device_id,
+                self.ip,
+                self.random_id,
+                &self.client_instance_id,
+            )
+            .is_none()
+        {
+            // Another link still owns the live session.
+            return;
+        }
+        if let Some(entry) = previous.as_mut()
+            && entry.is_connected
+        {
+            // Replacing a sender already retired the old connection. Restore
+            // its reservation, without advertising a nonexistent live link.
+            entry.is_connected = false;
+            entry.subnet_advertisement_active = false;
+            entry.disconnect_time = Some(SystemTime::now());
+        }
+        self.network_state
+            .restore_device_config(&self.device_id, previous);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let progress = crate::utils::diagnostics::Operation::new(
@@ -3160,6 +3201,7 @@ impl Drop for Session {
             }
         }
         match self.registration_status {
+            RegistrationStatus::RolledBack => {}
             RegistrationStatus::Confirmed => {
                 progress.stage("offline_ip");
                 let record = self.network_state.offline_ip(
@@ -3613,6 +3655,52 @@ mod tests {
         request.ip_variable = false;
         request.client_instance_id = vec![client_instance_id; 32];
         request
+    }
+
+    #[tokio::test]
+    async fn rejected_registration_restores_the_previous_reservation() {
+        let service = multi_link_test_service("net", "10.80.0.0/24".parse().unwrap()).await;
+        let (sender, _receiver) = mpsc::channel(8);
+        let first = service
+            .register(registration("net", "new"), sender.clone())
+            .await
+            .unwrap();
+        let state = first.network_state.clone();
+        let ip = first.ip;
+        first.rollback_registration(None);
+        assert!(!state.has_device("new"));
+        assert_eq!(
+            state.first_available_ip_excluding(&HashSet::new()).unwrap(),
+            ip
+        );
+
+        let active = service
+            .register(fixed_registration("net", "known", ip, 1), sender.clone())
+            .await
+            .unwrap();
+        let previous = state.get_device_entry("known");
+        let extra = service
+            .register(fixed_registration("net", "known", ip, 1), sender.clone())
+            .await
+            .unwrap();
+        extra.rollback_registration(previous);
+        assert!(state.is_device_online("known"));
+        drop(active);
+        assert!(!state.is_device_online("known"));
+
+        let previous = state.get_device_entry("known");
+        let other = Ipv4Addr::new(10, 80, 0, 3);
+        let changed = service
+            .register(fixed_registration("net", "known", other, 2), sender)
+            .await
+            .unwrap();
+        changed.rollback_registration(previous);
+        assert_eq!(state.configured_ip("known"), Some(ip));
+        assert!(!state.is_device_online("known"));
+        assert_eq!(
+            state.first_available_ip_excluding(&HashSet::new()).unwrap(),
+            other
+        );
     }
 
     #[tokio::test]
